@@ -32,7 +32,8 @@ if [[ -z "$alg_name" || -z "$task_name" || -z "$addition_info" || -z "$seed" || 
     exit 1
 fi
 
-# Process task name (remove _image or _pointcloud suffix)
+# 通过这里选择使用2D图像还是点云作为输入
+# 进程任务名称（删除_image或_pointcloud后缀）
 processed_task_name=${task_name}
 if [[ $task_name == *"_image"* ]]; then
     processed_task_name=${task_name//_image/}
@@ -40,7 +41,7 @@ elif [[ $task_name == *"_pointcloud"* ]]; then
     processed_task_name=${task_name//_pointcloud/}
 fi
 
-# Setup paths and configuration
+# 设置路径和配置
 base_path="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 task_zarr_name=${processed_task_name}
 zarr_path="${base_path}/ManiFlow/data/${task_zarr_name}.zarr"
@@ -50,8 +51,8 @@ run_dir="${base_path}/ManiFlow/data/outputs/${exp_name}_seed${seed}"
 config_name=${alg_name}
 
 
-# Environment setup
-# Environment setup
+
+# 环境设置
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export VK_ICD_FILENAMES="${SCRIPT_DIR}/nvidia_icd.json"
 export TOKENIZERS_PARALLELISM=false
@@ -59,7 +60,7 @@ export HYDRA_FULL_ERROR=1
 export CUDA_VISIBLE_DEVICES=${gpu_id}
 
 
-# Set wandb mode based on debug flag
+# 设置 wandb 模式基于调试标志
 if [ $DEBUG = True ]; then
     wandb_mode=offline
     echo -e "\033[33m=== DEBUG MODE ===\033[0m"
@@ -75,7 +76,7 @@ echo -e "\033[33mGPU ID: ${gpu_id}\033[0m"
 echo -e "\033[33mTrain: ${train}, Eval: ${eval}\033[0m"
 
 
-# Change to workspace directory
+# 切换到 workspace 文件
 cd ManiFlow/maniflow/workspace
 
 # Training phase
@@ -124,13 +125,13 @@ if [ $eval = True ]; then
         checkpoint.save_ckpt=${save_ckpt}
     
     if [ $? -eq 0 ]; then
-        echo -e "\033[32m=== Evaluation completed successfully ===\033[0m"
+        echo -e "\033[32m=== 评估成功完成 ===\033[0m"
     else
-        echo -e "\033[31m=== Evaluation failed ===\033[0m"
+        echo -e "\033[31m=== 评估失败 ===\033[0m"
         exit 1
     fi
 else
-    echo -e "\033[33m=== Skipping Evaluation ===\033[0m"
+    echo -e "\033[33m=== 跳过评估 ===\033[0m"
 fi
 
-echo -e "\033[32m=== Script completed ===\033[0m"
+echo -e "\033[32m=== 脚本完成 ===\033[0m"

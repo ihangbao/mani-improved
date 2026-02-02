@@ -31,18 +31,18 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             block_type="DiTX",
             obs_encoder: TimmObsEncoder = None,
             language_conditioned=False,
-            # consistency flow training parameters
-            flow_batch_ratio=0.75,
-            consistency_batch_ratio=0.25,
-            denoise_timesteps=10,
-            sample_t_mode_flow="beta", 
-            sample_t_mode_consistency="discrete",
-            sample_dt_mode_consistency="uniform", 
-            sample_target_t_mode="relative", # relative, absolute
+            # 一致性流训练参数
+            flow_batch_ratio=0.75,       # Batch 中用于基础流匹配训练的比例
+            consistency_batch_ratio=0.25, # Batch 中用于一致性训练的比例
+            denoise_timesteps=10,        # 去噪步骤数
+            sample_t_mode_flow="beta",   # 流匹配的时间采样策略 (Beta 分布更关注高噪区域)
+            sample_t_mode_consistency="discrete", # 一致性训练通常使用离散时间点
+            sample_dt_mode_consistency="uniform", # 一致性跳步步长采样
+            sample_target_t_mode="relative", # 目标时间模式：relative 表示预测 dt, absolute 表示预测 t+dt
             **kwargs):
         super().__init__()
 
-        # parse shape_meta
+        # 解析动作shape元数据
         action_shape = shape_meta['action']['shape']
         self.action_shape = action_shape
         if len(action_shape) == 1:
@@ -55,16 +55,21 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         obs_shape_meta = shape_meta['obs']
         obs_dict = dict_apply(obs_shape_meta, lambda x: x['shape'])
         
-        # create ManiFlow model
+        '''创建 ManiFlow 模型 (DiT-X)'''
         obs_feature_dim = obs_encoder.output_shape()[-1]
-        input_dim = action_dim + obs_feature_dim
+        #输入维度
+        input_dim = action_dim + obs_feature_dim 
+        #条件维度    
         global_cond_dim = None
+        
+        #判断是不是把观测作为全局条件而不是输入
         if obs_as_global_cond:
             input_dim = action_dim
             global_cond_dim = obs_feature_dim
 
      
-        cprint(f"[ManiFlowTransformerPointcloudPolicy] Using DiTX model", "red")
+        #定义DITX的模型架构
+        cprint(f"[ManiFlowTransformerImagePolicy] Using DiTX model", "red")
         model = DiTX(
             input_dim=input_dim,
             output_dim=action_dim,
@@ -96,6 +101,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         self.language_conditioned = language_conditioned
         self.kwargs = kwargs
 
+        # 保存训练配置
         self.num_inference_steps = num_inference_steps
         self.flow_batch_ratio = flow_batch_ratio
         self.consistency_batch_ratio = consistency_batch_ratio
@@ -122,20 +128,20 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
 
         print_params(self)
         
-    # ========= inference  ============
+    # ========= 推理  ============
     def conditional_sample(self, 
             condition_data, 
             vis_cond=None,
             lang_cond=None,
             **kwargs
             ):
-        
+        # 1. 生成初始高斯噪声 (t=0, 对应 Flow Matching 中的 Source)
         noise = torch.randn(
             size=condition_data.shape, 
             dtype=condition_data.dtype,
             device=condition_data.device,
             generator=None)
-        
+        # 2. 调用 ODE 求解器进行生成
         ode_traj = self.sample_ode(
             x0 = noise, 
             N = self.num_inference_steps,
@@ -143,16 +149,18 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             lang_cond=lang_cond,
            **kwargs)
         
-        return ode_traj[-1] # sample ode returns the whole traj, return the last one
+        return ode_traj[-1] # sample_ode 返回整个轨迹, 返回最后一个时间步的样本
     
 
 
     def predict_action(self, obs_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """
+        主推理入口：处理观测 -> 编码 -> 采样 -> 反归一化
+
         obs_dict: must include "obs" key
         result: must include "action" key
         """
-        # normalize input
+        # 归一化输入
         nobs = self.normalizer.normalize(obs_dict)
         
         value = next(iter(nobs.values()))
@@ -162,43 +170,43 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         Do = self.obs_feature_dim
         To = self.n_obs_steps
 
-        # build input
+        # 构建输入
         device = self.device
         dtype = self.dtype
 
-        # handle different ways of passing observation
+        # 处理不同的观测传递方式
         vis_cond = None
         lang_cond = None
 
         if self.language_conditioned:
-            # assume nobs has 'task_name' key for language condition
+            # 假设 nobs 包含 'task_name' 键作为语言条件
             lang_cond = nobs.get('task_name', None)
             assert lang_cond is not None, "Language goal is required"
 
-        # condition through visual feature
+        # 视觉编码 (ResNet/ViT)
         this_nobs = dict_apply(nobs, lambda x: x[:,:To,...].to(device))
         nobs_features = self.obs_encoder(this_nobs).to(device) 
         vis_cond = nobs_features.reshape(B, -1, Do) # B, self.n_obs_steps*L, Do
-        # empty data for action
+        # 准备空的动作容器 (用于占位形状)
         cond_data = torch.zeros(size=(B, T, Da), device=device, dtype=dtype)
 
-        # run sampling
+        # 核心：运行条件采样
         nsample = self.conditional_sample(
             cond_data, 
             vis_cond=vis_cond,
             lang_cond=lang_cond,
             **self.kwargs)
         
-        # unnormalize prediction
+        # 反归一化并输出结果
         naction_pred = nsample[...,:Da]
         action_pred = self.normalizer['action'].unnormalize(naction_pred)
 
-        # get action
+        # 获取动作
         start = To - 1
         end = start + self.n_action_steps
         action = action_pred[:,start:end]
         
-        # get prediction
+        # 获取预测结果
         result = {
             'action': action,
             'action_pred': action_pred,
@@ -206,7 +214,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         
         return result
 
-    # ========= training  ============
+    # ========= 训练  ============
     def set_normalizer(self, normalizer: LinearNormalizer):
         self.normalizer.load_state_dict(normalizer.state_dict())
 
@@ -246,7 +254,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
     
     def sample_t(self, batch_size, mode="uniform"):
         """
-        Sample t for flow matching or consistency training.
+        采样时间步 t，用于流匹配或一致性训练。
         """
         if mode == "uniform":
             t = torch.rand((batch_size,), device=self.device)
@@ -267,7 +275,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
 
     def sample_dt(self, batch_size, sample_dt_mode="uniform"):
         """
-        Sample dt for consistency training.
+        采样时间步差 dt，用于一致性训练。
         """
         if sample_dt_mode == "uniform":
             dt = torch.rand((batch_size,), device=self.device)
@@ -278,30 +286,30 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
     
     def linear_interpolate(self, noise, target, timestep, epsilon=0.0):
         """
-        Linear interpolation between noise and target data with optional noise preservation.
+        线性_插值，在噪声和目标数据之间插值，同时可选保留部分噪声。
         
         Args:
-            noise (Tensor): Initial noise at t=0
-            target (Tensor): Target data point at t=1  
-            timestep (float): Interpolation parameter in [0, 1]
-                            t=0 returns pure noise, t=1 returns target + epsilon*noise
-            epsilon (float): Noise preservation factor. Controls minimum noise retained.
-                            Default 0.0 for standard linear interpolation.
+            noise (Tensor): 初始化噪声 at t=0
+            target (Tensor): 目标数据点 at t=1  
+            timestep (float): 插值参数，范围在 [0, 1]
+                            t=0 返回纯噪声，t=1 返回目标 + epsilon*噪声
+            epsilon (float): 噪声保留因子。控制最小保留噪声量。
+                            默认 0.0 表示标准线性插值。
                             
         Returns:
-            Tensor: Interpolated data point at given timestep
+            Tensor: 插值后的数据点，给定插值参数
             
         Examples:
-            >>> # Standard linear interpolation (epsilon=0)
-            >>> result = linear_interpolate(noise, data, 0.5)  # 50% noise + 50% data
+            >>> # 标准线性插值 (epsilon=0)
+            >>> result = linear_interpolate(noise, data, 0.5)  # 50% 噪声 + 50% 数据
             
-            >>> # With noise preservation (epsilon=0.01) 
-            >>> result = linear_interpolate(noise, data, 1.0, epsilon=0.01)  # data + 1% noise
+            >>> # 带噪声保留 (epsilon=0.01) 
+            >>> result = linear_interpolate(noise, data, 1.0, epsilon=0.01)  # 数据 + 1% 噪声
         """
-        # Calculate noise coefficient with epsilon adjustment
+        # 计算带有 epsilon 调整的噪声系数
         noise_coeff = 1.0 - (1.0 - epsilon) * timestep
         
-        # Linear combination: preserved_noise + scaled_target
+        # 线性组合：保留的噪声 + 缩放的目标
         interpolated_data_point = noise_coeff * noise + timestep * target
         
         return interpolated_data_point
@@ -309,37 +317,42 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
     
     def get_flow_velocity(self, actions, **model_kwargs):
         """
-        Get flow velocity targets for training.
-        Flow training is used to train the model to predict instantaneous velocity given a timestep.
+        构建【基础流匹配】的训练目标。
+        目标：给定任意时刻 t，预测从噪声指向数据的瞬时速度 v。
         """
         target_dict = {}
         
-        # get visual and language conditions
+        # 0. 获取视觉和语言条件
         vis_cond = model_kwargs.get('vis_cond', None)
         lang_cond = model_kwargs.get('lang_cond', None)
         flow_batchsize = actions.shape[0]
         device = actions.device
         
-        # sample t and dt for flow
-        # dt is zero for flow, as we aim to predict the instantaneous velocity at t
+        # 1. 采样时间步 t (Beta 分布)
+        # 采样 t 和 dt 用于流匹配
+        # 对于流匹配，dt 为零，因为我们旨在预测时刻 t 的瞬时速度
         t_flow = self.sample_t(flow_batchsize, mode=self.sample_t_mode_flow).to(device)
         t_flow = t_flow.view(-1, 1, 1)
         dt_flow = torch.zeros((flow_batchsize,), device=device)
         
-        # get target timestep
-        # target_t_flow is the target timestep for the flow step
-        # it can be either absolute or relative to t_flow
-        # if absolute, it is t_flow + dt_flow
-        # if relative, it is just dt_flow
+        # 2. 设置目标时间 target_t (为了兼容一致性接口)
+        # target_t_flow 是流步骤的目标时间步
+        # 它可以是绝对的，也可以相对于 t_flow
+        # 如果是绝对的，则为 t_flow + dt_flow
+        # 如果是相对的，则只是 dt_flow
         if self.sample_target_t_mode == "absolute":
             target_t_flow = t_flow.squeeze() + dt_flow
         elif self.sample_target_t_mode == "relative":
             target_t_flow = dt_flow
         
-        # compute interpolated data points at t and predict flow velocity
-        x_0_flow = torch.randn_like(actions, device=device) 
-        x_1_flow = actions.to(device) 
+        # 3. 构造加噪数据 x_t (Interpolant)
+        # #计算插值数据点在t和预测流速
+        x_0_flow = torch.randn_like(actions, device=device)   # 纯噪声
+        x_1_flow = actions.to(device)                         # 真实动作数据
         x_t_flow = self.linear_interpolate(x_0_flow, x_1_flow, t_flow, epsilon=0.0)
+        
+        # 4. 计算真实速度标签 v_target
+        # Flow Matching 定义的向量场方向：从噪声指向数据
         v_t_flow = x_1_flow - x_0_flow
 
         target_dict['x_t'] = x_t_flow
@@ -353,47 +366,48 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
     
     def get_consistency_velocity(self, actions, **model_kwargs):
         """
-        Get consistency velocity targets for training.
-        Consistency training is used to train the model to be consistent across different timesteps.
+        构建【一致性训练】的训练目标。
+        一致性训练用于训练模型在不同时间步之间保持一致。
         """
         target_dict = {}
         
-        # get visual and language conditions
+        # 获取视觉和语言条件
         vis_cond = model_kwargs.get('vis_cond', None)
         lang_cond = model_kwargs.get('lang_cond', None)
-        ema_model = model_kwargs.get('ema_model', None)
+        ema_model = model_kwargs.get('ema_model', None)   # 关键：需要 EMA 教师模型
         consistency_batchsize = actions.shape[0]
         device = actions.device
 
-        # sample t and dt for consistency training
+        # 1. 采样时间步 t 和时间增量 dt (Beta 分布)
         t_ct = self.sample_t(consistency_batchsize, mode=self.sample_t_mode_consistency).to(device)
         t_ct = t_ct.view(-1, 1, 1)
         delta_t1 = self.sample_dt(consistency_batchsize, sample_dt_mode=self.sample_dt_mode_consistency).to(device)
         # delta_t2 = self.sample_dt(consistency_batchsize, sample_dt_mode=self.sample_dt_mode_consistency).to(device)
         delta_t2 = delta_t1.clone() # use the same delta_t or resample a new one
 
-        # compute next timestep
+        # 2. 计算下一个时间步
         t_next = t_ct.squeeze() + delta_t1
         t_next = torch.clamp(t_next, max=1.0) # clip t to ensure it does not exceed 1.0
         t_next = t_next.view(-1, 1, 1)
         
-        # compute target timestep
-        # target_t_next is the target timestep for the next step
-        # it can be either absolute or relative to t_next
-        # if absolute, it is t_next + delta_t2
-        # if relative, it is just delta_t2
+        # 3. 计算目标时间步 target_t_next(用于教师模型输入)
+        # target_t_next 是下一个时间步的目标时间步
+        # 它可以是绝对的，也可以相对于 t_next
+        # 如果是绝对的，则为 t_next + delta_t2
+        # 如果是相对的，则只是 delta_t2
         if self.sample_target_t_mode == "absolute":
             target_t_next = t_next.squeeze() + delta_t2
         elif self.sample_target_t_mode == "relative":
             target_t_next = delta_t2
 
-        # compute interpolated data points at timestep t and t_next
+        # 4. 计算插值数据点在t和t_next
         x0_ct = torch.randn_like(actions, device=device) 
         x1_ct = actions.to(device) 
         x_t_ct = self.linear_interpolate(x0_ct, x1_ct, t_ct, epsilon=0.0)
         x_t_next = self.linear_interpolate(x0_ct, x1_ct, t_next, epsilon=0.0)
 
-        # predict the average velocity from t_next toward next target (t_next + delta_t2)
+        # 5. 预测从 t_next 到下一个目标 (t_next + delta_t2) 的平均速度
+        #用 EMA 教师模型预测未来的速度
         with torch.no_grad():
             v_avg_to_next_target = ema_model.model(
                 sample=x_t_next, 
@@ -402,27 +416,36 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
                 vis_cond=vis_cond[-consistency_batchsize:],
                 lang_cond=lang_cond[-consistency_batchsize:] if lang_cond is not None else None,
             ) 
-        # predict the target data point using the average velocity
+        
+        # 6. 【一致性约束计算】
+        # 6.1 根据教师模型在 t_next 的预测，估算终点 (pred_x1)
+        # 公式：x_1 = x_t + (1-t) * v
+        # 使用平均速度预测目标数据点
         pred_x1_ct = x_t_next + (1 - t_next) * v_avg_to_next_target
-        # estimate the velocity at t by using the predicted endpoint
+        # 6.2 强制当前时刻 t 的预测也指向同一个终点 pred_x1
+        # 计算所需的当前速度 v_ct
         v_ct = (pred_x1_ct - x_t_ct) / (1 - t_ct)
 
-        # target_t_ct is the target timestep for the current timestep t
+        # Target_t_ct是当前时间步骤t的目标时间步骤
+        ## 设置当前输入的目标时间参数
         target_t_ct = delta_t1 if self.sample_target_t_mode == "relative" else t_next.squeeze()
         
         target_dict['x_t'] = x_t_ct
         target_dict['t'] = t_ct
         target_dict['target_t'] = target_t_ct
-        target_dict['v_target'] = v_ct
+        target_dict['v_target'] = v_ct     ## 这就是一致性 Loss 的标签
 
         return target_dict
     
     @torch.no_grad()
     def sample_ode(self, x0=None, N=None, **model_kwargs):
-        ### NOTE: Use Euler method to sample from the learned flow
+        """
+        欧拉法 ODE 求解器。
+        根据 DiT 预测的速度场，一步步更新动作位置。
+        """
         if N is None:
             N = self.num_inference_steps
-        dt = 1./N
+        dt = 1./N   # 步长
         traj = [] # to store the trajectory
         x = x0.detach().clone()
         batchsize = x.shape[0]
@@ -432,18 +455,26 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
 
         for i in range(N):
             ti = torch.ones((batchsize,), device=self.device) * t[i]
+            # 计算 target_t 输入，告诉模型“我们要去哪里”
             if self.sample_target_t_mode == "absolute":
                 target_t = ti + dt
             elif self.sample_target_t_mode == "relative":
                 target_t = dt
+            # 模型预测速度
             pred = self.model(x, ti, target_t=target_t, **model_kwargs)
+            
+            # 欧拉更新: x_new = x_old + v * dt
             x = x.detach().clone() + pred * dt
             traj.append(x.detach().clone())
 
         return traj
 
     def compute_loss(self, batch, ema_model=None, **kwargs):
-        # normalize input
+        """
+        计算总损失：Flow Matching Loss + Consistency Loss
+        """
+        # 数据归一化与编码
+        # 这里只对 Obs 和 Action 归一化，没有加噪
         nobs = self.normalizer.normalize(batch['obs'])
         nactions = self.normalizer['action'].normalize(batch['action']).to(self.device)
 
@@ -459,7 +490,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         ema_model = ema_model
 
         if self.language_conditioned:
-            # we assume language condition is passed as 'task_name'
+            # 我们假设语言条件作为‘task_name’传递
             lang_cond = nobs.get('task_name', None)
             assert lang_cond is not None, "Language goal is required"
 
@@ -469,7 +500,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         nobs_features = self.obs_encoder(this_nobs)
         vis_cond = nobs_features.reshape(batch_size, -1, self.obs_feature_dim)
         
-        """Get flow and consistency targets"""
+        """得到 flow 和 consistency 目标"""
         flow_batchsize = int(batch_size * self.flow_batch_ratio)
         consistency_batchsize = int(batch_size * self.consistency_batch_ratio)
     
@@ -501,17 +532,17 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             )
         v_ct_pred_magnitude = torch.sqrt(torch.mean(v_ct_pred ** 2)).item()
 
-        """Compute losses"""
+        """计算损失"""
         loss = 0.
 
-        # compute flow loss 
+        # 计算 flow 损失 
         v_flow_target = flow_target_dict['v_target']
         loss_flow = F.mse_loss(v_flow_pred, v_flow_target, reduction='none')
         loss_flow = reduce(loss_flow, 'b ... -> b (...)', 'mean')
         loss += loss_flow.mean()
         loss_flow = loss_flow.mean().item()
 
-        # compute consistency training loss
+        # 计算 一致性训练 损失
         v_ct_target = consistency_target_dict['v_target']
         loss_ct = F.mse_loss(v_ct_pred, v_ct_target, reduction='none')
         loss_ct = reduce(loss_ct, 'b ... -> b (...)', 'mean')

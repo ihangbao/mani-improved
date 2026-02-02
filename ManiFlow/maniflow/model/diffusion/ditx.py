@@ -19,14 +19,23 @@ from termcolor import cprint
 
 logger = logging.getLogger(__name__)
 
+'''
+1. 什么是一致性流训练模型？一致性的含义是什么？是如何定义的？
+'''
+
+#最后一层
 class FinalLayer(nn.Module):
     """
-    The final layer of DIT-X, adopted from RDT.
+    DIT-X 的最终输出层，改编自 RDT (Robotics Diffusion Transformer)。
+    作用：将 Transformer 的隐层特征映射回动作空间 (output_dim)。
     """
     def __init__(self, hidden_size, out_channels):
         super().__init__()
+        # 使用 RMSNorm 进行最终归一化，比 LayerNorm 更稳定
         self.norm_final = RmsNorm(hidden_size, eps=1e-6)
+        # 近似 GELU 激活函数
         approx_gelu = lambda: nn.GELU(approximate="tanh")
+        # 最终的 MLP 映射，不使用 Dropout，输出维度为动作维度
         self.ffn_final = Mlp(in_features=hidden_size,
             hidden_features=hidden_size,
             out_features=out_channels, 
@@ -39,29 +48,29 @@ class FinalLayer(nn.Module):
     
 class DiTX(nn.Module):
     """
-    Consistency Flow Training model with a Diffusion Transformer backbone.
+    一致性流训练模型 with a 扩散 Transformer backbone.
     """
     def __init__(
         self,
-        input_dim: int,
-        output_dim: int,
-        horizon: int,
-        n_obs_steps: int = None,
-        cond_dim: int = 256,
-        visual_cond_len: int = 1024,
-        diffusion_timestep_embed_dim: int = 256,
-        diffusion_target_t_embed_dim: int = 256,
-        block_type: str = "DiTX",
-        n_layer: int = 12,
-        n_head: int = 12,
-        n_emb: int = 768,
-        mlp_ratio: float = 4.0,
-        p_drop_attn: float = 0.1,
+        input_dim: int,          # 输入动作/状态的维度
+        output_dim: int,         # 输出动作的维度
+        horizon: int,            # 预测的时间步长 (Action Horizon) 
+        n_obs_steps: int = None, # 观测历史步数
+        cond_dim: int = 256,     # 视觉条件特征的维度
+        visual_cond_len: int = 1024, # 视觉 Tokens 的最大长度
+        diffusion_timestep_embed_dim: int = 256, # 时间步嵌入维度
+        diffusion_target_t_embed_dim: int = 256, # 目标时间步 (Consistency Target) 嵌入维度
+        block_type: str = "DiTX", # Transformer 块类型
+        n_layer: int = 12,       # Transformer 层数
+        n_head: int = 12,        # 注意力头数
+        n_emb: int = 768,        # 隐层维度 (Embedding Dimension)
+        mlp_ratio: float = 4.0,  # MLP 扩充比例
+        p_drop_attn: float = 0.1, # Attention Dropout
         qkv_bias: bool = False,
         qk_norm: bool = False,
-        pre_norm_modality: bool = False,
-        language_conditioned: bool=False,
-        language_model: str = "t5-small",
+        pre_norm_modality: bool = False, # 是否对模态输入进行预归一化 (Pre-norm)
+        language_conditioned: bool=False, # 是否使用语言条件 
+        language_model: str = "t5-small", # 默认使用 T5-small 作为语言编码器
     ):
         super().__init__()
         self.n_obs_steps = n_obs_steps
@@ -69,35 +78,46 @@ class DiTX(nn.Module):
         self.language_conditioned = language_conditioned
         self.pre_norm_modality = pre_norm_modality
         
-        # constants
+        # 常量定义
         T = horizon
         self.T = T
         self.horizon = horizon
 
-        # input embedding stem
+        ''' --- 1. 输入嵌入层 (Input Embedding Stem) ---'''
         self.hidden_dim = n_emb
+        # 将低维动作/状态映射到 Transformer 隐层维度
         self.input_emb = nn.Linear(input_dim, n_emb)
+        # 可学习的动作序列位置编码 (Positional Embedding)
         self.pos_emb = nn.Parameter(torch.zeros(1, T, n_emb))
-        self.vis_cond_obs_emb = nn.Linear(cond_dim, n_emb) # visual condition observation embedding
+        # 视觉条件嵌入：将视觉特征映射到隐层维度
+        self.vis_cond_obs_emb = nn.Linear(cond_dim, n_emb)
+        # 视觉序列专用的可学习位置编码
         self.vis_cond_pos_embed = nn.Parameter(
             torch.zeros(1, visual_cond_len * n_obs_steps, n_emb)
-            )  # learnable visual condition positional embedding
+            )  
         
-        # pre-norm visual modality
+        # 视觉模态预归一化 (可选)
         if self.pre_norm_modality:
-            # If pre-norm modality is used, apply adaLN modulation before the transformer blocks
+            # 使用 AdaLN 对视觉输入进行调节，增强模态融合的稳定性
             self.vis_norm = AdaptiveLayerNorm(
                 dim=n_emb,
                 dim_cond=n_emb,
             )
 
-        # timestep and target_t cond encoder
+        ''' --- 2. 时间步编码 (Time Conditioning) ---'''
+        # 论文核心：ManiFlow 引入了 "Consistency Training" 
+        # 需要同时处理当前时间步 t 和目标时间步 target_t (用于计算一致性损失)。
+        
+        # 当前时间步 t 的编码器 (Flow Timestep)
         flow_timestep_encoder = nn.Sequential(
             SinusoidalPosEmb(diffusion_timestep_embed_dim),
             nn.Linear(diffusion_timestep_embed_dim, diffusion_timestep_embed_dim * 4),
-            nn.Mish(),
+            nn.Mish(),        # 使用 Mish 激活函数
             nn.Linear(diffusion_timestep_embed_dim * 4, n_emb),
         )
+        
+        # 目标时间步 target_t 的编码器 (Target Timestep for Consistency)
+        # 在 Flow Matching 训练中用于指示轨迹的终点或下一步位置
         flow_target_t_encoder = nn.Sequential(
             SinusoidalPosEmb(diffusion_target_t_embed_dim),
             nn.Linear(diffusion_target_t_embed_dim, diffusion_target_t_embed_dim * 4),
@@ -106,28 +126,34 @@ class DiTX(nn.Module):
         )
         self.flow_timestep_encoder = flow_timestep_encoder
         self.flow_target_t_encoder = flow_target_t_encoder
+        
+        # 将 t 和 target_t 的特征融合，生成统一的时间条件 time_c
         self.timestep_target_t_adaptor = nn.Linear(self.hidden_dim * 2, self.hidden_dim)
 
-        # Language conditioning, use T5-small as default
+        ''' --- 3. 语言条件 (Language Conditioning) ---'''
         if self.language_conditioned:
+            #加载 T5 编码器 (冻结参数)
             self.load_T5_encoder(
                 model_name=language_model,
                 freeze=True)
+            # 语言特征适配器：将 T5 的 512 维输出投影到 n_emb
             self.lang_adaptor = self.build_condition_adapter(
                 "mlp2x_gelu", 
                 in_features=self.language_encoder_out_dim, 
                 out_features=n_emb
             )
-            # pre-norm language modality
+            # 语言模态预归一化 (可选)
             if self.pre_norm_modality:
                 self.lang_norm = AdaptiveLayerNorm(
                     dim=n_emb,
                     dim_cond=n_emb,
                 )
             
-        # Building the transformer blocks
+        ''' --- 4. 构建 Transformer 主干 ---'''
         self.block_type = block_type
         if block_type == "DiTX":
+            # 堆叠 DiTXBlock
+            # DiTXBlock 支持 AdaLN-Zero 和 Cross-Attention 调节
             self.blocks = nn.ModuleList([
                 DiTXBlock(n_emb, n_head, mlp_ratio=mlp_ratio, p_drop_attn=p_drop_attn, 
                     qkv_bias=qkv_bias, qk_norm=qk_norm) for _ in range(n_layer)
@@ -135,9 +161,10 @@ class DiTX(nn.Module):
             cprint(f"[DiTX Transformer] Initialized {n_layer} DiTX blocks with hidden size {n_emb}, "
                     f"num heads {n_head}, mlp ratio {mlp_ratio}, dropout {p_drop_attn}, qkv_bias {qkv_bias}, qk_norm {qk_norm}", "cyan")
         
-        # Final Layer
+        '''--- 5. 输出层 ---'''
         self.final_layer = FinalLayer(n_emb, output_dim)
 
+        # 初始化权重 (AdaLN-Zero 初始化策略)
         self.initialize_weights()
         cprint(f"[DiTX Transformer] Initialized weights for DiTX", "green")
 
@@ -148,10 +175,12 @@ class DiTX(nn.Module):
     
     def build_condition_adapter(
         self, projector_type, in_features, out_features):
+        """构建条件适配器 (通常是 MLP)，用于将不同模态特征投影到统一维度"""
         projector = None
         if projector_type == 'linear':
             projector = nn.Linear(in_features, out_features)
         else:
+            # 解析 mlpDx_gelu 格式，例如 mlp2x_gelu
             mlp_gelu_match = re.match(r'^mlp(\d+)x_gelu$', projector_type)
             if mlp_gelu_match:
                 mlp_depth = int(mlp_gelu_match.group(1))
@@ -166,8 +195,9 @@ class DiTX(nn.Module):
 
         return projector
     
-    # language encoder
+    # --- T5 语言编码器相关方法 ---
     def load_T5_encoder(self, model_name, freeze=True):
+        """加载 HuggingFace T5 模型并根据需要冻结权重"""
         from transformers import (
             T5Config,
             T5EncoderModel,
@@ -184,7 +214,7 @@ class DiTX(nn.Module):
         self.tokenizer = AutoTokenizer.from_pretrained(pretrained_model_id)
         if freeze:
             self.language_encoder.eval()
-            # freeze the language encoder
+            # 冻结语言编码器参数，这是机器人学习中的常见做法，以保留预训练语义 
             for param in self.language_encoder.parameters():
                 param.requires_grad = False
 
@@ -197,6 +227,7 @@ class DiTX(nn.Module):
                              output_type="sentence",
                              device="cuda" if torch.cuda.is_available() else "cpu"
                              ):
+        """使用 T5 对文本指令进行编码"""
         language_inputs = self.tokenizer(
             lang_cond,
             return_tensors="pt",
@@ -209,10 +240,10 @@ class DiTX(nn.Module):
             input_ids=input_ids,
             attention_mask=attention_mask,
             )
-        token_embeddings = encoder_outputs.last_hidden_state
+        token_embeddings = encoder_outputs.last_hidden_state      # 返回 Token 级别的嵌入 (B, Seq_Len, Dim)
         if output_type == "token":
             return token_embeddings
-        # obtain sentence embedding by averaging the token embeddings
+        # 如果需要句子级别的嵌入，则取平均
         sentence_embedding = torch.mean(token_embeddings, dim=1).squeeze(1) # (B, 512)
         if norm_lang_embedding:
             sentence_embedding = F.normalize(sentence_embedding, p=2, dim=-1)
@@ -220,6 +251,10 @@ class DiTX(nn.Module):
         return sentence_embedding
 
     def initialize_weights(self):
+        """
+        权重初始化逻辑。
+        特别注意：AdaLN-Zero 初始化策略
+        """
         for block in self.blocks:
             # Initialize self_attn's in_proj_weight and out_proj
             nn.init.xavier_uniform_(block.self_attn.in_proj_weight)
@@ -237,73 +272,73 @@ class DiTX(nn.Module):
                     nn.init.constant_(module.bias, 0)
         self.apply(_basic_init)
 
-        # Zero-out adaLN modulation layers in DiT blocks:
+        # DiT 特有的 AdaLN-Zero 初始化：
+        # 将 adaLN 调制层的最后一个全连接层初始化为 0。
+        # [cite_start]这样模型在训练初期表现为恒等映射 (Identity Function)，有助于训练稳定 [cite: 32, 156]。
         for block in self.blocks:
             nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
             nn.init.constant_(block.adaLN_modulation[-1].bias, 0)
         
 
-        # Initialize input emb by normal distribution:
+        # 普通嵌入层使用正态分布初始化
         nn.init.normal_(self.input_emb.weight, std=0.02)
         nn.init.constant_(self.input_emb.bias, 0) if self.input_emb.bias is not None else None
 
-        # Initialize pos emb by normal distribution:
+        # 位置嵌入层使用正态分布初始化
         nn.init.normal_(self.pos_emb, std=0.02)       
         # nn.init.constant_(self.pos_emb, 0) # not used 
 
-        # Initialize diffusion step encoder:
+        # 时间步编码器初始化
         for layer in self.flow_timestep_encoder:
             if isinstance(layer, nn.Linear):
                 nn.init.normal_(layer.weight, std=0.02)
                 if layer.bias is not None:
                     nn.init.constant_(layer.bias, 0)
         
-        # Initialize diffusion target_t encoder:
+        # 目标时间步编码器初始化
         for layer in self.flow_target_t_encoder:
             if isinstance(layer, nn.Linear):
                 nn.init.normal_(layer.weight, std=0.02)
                 if layer.bias is not None:
                     nn.init.constant_(layer.bias, 0)
         
-        # Initialize conditional observation embedding:
+        # 视觉条件嵌入初始化
         nn.init.normal_(self.vis_cond_obs_emb.weight, std=0.02)
         nn.init.constant_(self.vis_cond_obs_emb.bias, 0) if self.vis_cond_obs_emb.bias is not None else None
 
-        # Initialize the adapter for timestep and target_t
+        # 时间步和目标时间步适配器初始化
         nn.init.normal_(self.timestep_target_t_adaptor.weight, std=0.02)
         nn.init.constant_(self.timestep_target_t_adaptor.bias, 0)
 
         if self.language_conditioned:
-            # Initialize the language condition adapter
+            # 语言条件适配器初始化
             nn.init.normal_(self.lang_adaptor[0].weight, std=0.02)
             nn.init.constant_(self.lang_adaptor[0].bias, 0) if self.lang_adaptor[0].bias is not None else None
             nn.init.normal_(self.lang_adaptor[-1].weight, std=0.02)
             nn.init.constant_(self.lang_adaptor[-1].bias, 0) if self.lang_adaptor[-1].bias is not None else None
         
         if self.pre_norm_modality:
-            # Initialize the adaptive layer norm for visual condition
+            # 视觉条件的自适应层归一化初始化
             nn.init.zeros_(self.vis_norm.cond_linear.weight)
             nn.init.constant_(self.vis_norm.cond_linear.bias[:self.hidden_dim], 1.)
             nn.init.zeros_(self.vis_norm.cond_linear.bias[self.hidden_dim:])
             if self.language_conditioned:
-                # Initialize the adaptive layer norm for language condition
+                # 语言条件的自适应层归一化初始化
                 nn.init.zeros_(self.lang_norm.cond_linear.weight)
                 nn.init.constant_(self.lang_norm.cond_linear.bias[:self.hidden_dim], 1.)
                 nn.init.zeros_(self.lang_norm.cond_linear.bias[self.hidden_dim:])
 
-        # Initialize the final layer: zero-out the final linear layer
+        # 最终层初始化：将最后一个线性层的权重和偏置初始化为0
         nn.init.constant_(self.final_layer.ffn_final.fc2.weight, 0)
         nn.init.constant_(self.final_layer.ffn_final.fc2.bias, 0)
 
     def get_optim_groups(self, weight_decay: float=1e-3):
         """
-        This long function is unfortunately doing something very simple and is being very defensive:
-        We are separating out all parameters of the model into two buckets: those that will experience
-        weight decay for regularization and those that won't (biases, and layernorm/embedding weights).
-        We are then returning the PyTorch optimizer object.
+        获取优化器参数分组。
+        逻辑：对 Linear 和 Attention 的权重应用 weight_decay，
+        但对 Biases、LayerNorm、Embedding 等参数禁用 weight_decay 以提高稳定性。
         """
-
-        # separate out all parameters to those that will and won't experience regularizing weight decay
+        # 将所有参数分离出来，以区分那些将经历正则化权重衰减和不会经历正则化权重衰减的参数
         decay = set()
         no_decay = set()
         whitelist_weight_modules = (torch.nn.Linear, torch.nn.MultiheadAttention)
@@ -325,10 +360,10 @@ class DiTX(nn.Module):
                     # weights of blacklist modules will NOT be weight decayed
                     no_decay.add(fpn)
 
-        # special case the position embedding parameter in the root GPT module as not decayed
+        # 特殊处理根 GPT 模块中的位置嵌入参数，不进行权重衰减
         no_decay.add("pos_emb")
         if self.vis_cond_pos_embed is not None:
-            # this is a learnable parameter, so we don't want to decay it
+            # 这是一个可学习的参数，因此我们不希望对其进行权重衰减
             no_decay.add("vis_cond_pos_embed") 
 
         # validate that we considered every parameter
@@ -376,25 +411,25 @@ class DiTX(nn.Module):
             lang_cond: Union[torch.Tensor, list, str] = None,
             **kwargs):
         """
-        Forward pass of the DiTX model.
-        Input:
-            x: (B,T,input_dim)
-            timestep: (B,) or int, maniflow time step t
-            target_t: (B,) or float, the target absolute or relative time for the consistency flow training process
-            vis_cond: (B,T, vis_cond_dim) 
-            lang_cond: (B,) or list of strings, language condition input
-            **kwargs: additional arguments
-        output: 
-            action: (B,T,output_dim)
+        DiTX 模型的前向传播。
+        输入:
+            sample: (B, T, input_dim) - 当前带噪声的动作序列
+            timestep: (B,) - 当前扩散时间步 t
+            [cite_start]target_t: (B,) - 目标时间步 (Consistency Training 用) [cite: 73]
+            vis_cond: (B, T_obs, vis_cond_dim) - 视觉特征输入
+            lang_cond: (B,) - 语言指令列表或 Tensor
+        输出:
+            action: (B, T, output_dim) - 预测的动作或速度场 (Velocity Field)
         """
 
-        # process input
-        input_emb = self.input_emb(sample) # (B, T, n_emb)
-        x = input_emb + self.pos_emb # (B, T, n_emb)
+        '''--- 0. 处理输入序列 ---'''
+        input_emb = self.input_emb(sample)    # (B, T, n_emb)
+        x = input_emb + self.pos_emb          # 加上位置编码 (B, T, n_emb)
  
 
-        # 1. time
+        ''' --- 1. 时间步条件编码 ---'''
         timesteps = timestep
+        # 确保时间步是 Tensor 并移动到正确设备
         if not torch.is_tensor(timesteps):
             # TODO: this requires sync between CPU and GPU. So try to pass timesteps as tensors if you can
             timesteps = torch.tensor([timesteps], dtype=torch.long, device=sample.device)
@@ -405,7 +440,7 @@ class DiTX(nn.Module):
         timestep_embed = self.flow_timestep_encoder(timesteps) # (B, n_emb)
         
 
-        # 2. target_t
+        '''--- 2. 处理目标时间步 (Target Time - for Consistency) ---'''
         target_ts = target_t
         if not torch.is_tensor(target_ts): 
             target_ts = torch.tensor([target_ts], dtype=torch.float32, device=sample.device)    
@@ -414,37 +449,44 @@ class DiTX(nn.Module):
         target_ts = target_ts.expand(sample.shape[0])
         target_t_embed = self.flow_target_t_encoder(target_ts) # (B, n_emb)
         
+        # 融合 t 和 target_t，生成用于 AdaLN 的全局时间条件 time_c
         time_c = torch.cat([timestep_embed, target_t_embed], dim=-1) # (B, 2*n_emb)
         time_c = self.timestep_target_t_adaptor(time_c) # (B, n_emb)
         
 
-        # 3. visual condition
+        '''--- 3. 处理视觉条件 (Visual Condition) ---'''
         vis_con_obs_emb = self.vis_cond_obs_emb(vis_cond) # (B, L, n_emb)
+        # 加上视觉专用的位置编码
         vis_cond_pos_embed = self.vis_cond_pos_embed[:, :vis_cond.shape[1]]
         context_c = vis_con_obs_emb + vis_cond_pos_embed # (B, L, n_emb)
+        
+        # 如果启用 Pre-norm，使用时间条件 time_c 对视觉特征进行 AdaLN 调节
         if self.pre_norm_modality:
             context_c = self.vis_norm(context_c, time_c)
 
 
-        # 4. language condition
+        '''--- 4. 处理语言条件 (Language Condition) ---'''
         if self.language_conditioned:
             assert lang_cond is not None
+            # T5 编码文本 -> (B, L_lang, 512)
             lang_c = self.encode_text_input_T5(lang_cond, output_type="token", device=sample.device) # (B, L_lang, 512)
+            # 投影到隐层维度
             lang_c = self.lang_adaptor(lang_c) # (B, L, D) or (B, D)
             if self.pre_norm_modality:
                 lang_c = self.lang_norm(lang_c, time_c)
+            # 将视觉 Token 和语言 Token 拼接作为 Cross-Attention 的上下文
             context_c = torch.cat([context_c, lang_c], dim=1) # (B, L + L_lang, n_emb)
 
 
-        # 5. transformer blocks
+        '''--- 5. 通过 Transformer Block (DiT-X) ---'''
         for block in self.blocks:
             x = block(x, time_c, context_c) # (B, T, n_emb)
 
 
-        # 6. head
+        '''--- 6. 输出头 ---'''
         x = self.final_layer(x)
        
-        # (B, T, output_dim)
+        # # 裁剪输出以匹配预测 Horizon (B, T, output_dim)
         x = x[:, -self.horizon:] # (B, T, out_channels)
         
         return x

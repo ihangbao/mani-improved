@@ -1,0 +1,65 @@
+defaults:
+  - ../robotwin_env/pick_apple_messy@robotwin_env # 如果没有对应的仿真环境，这一行可能需要在代码里被跳过，或者指向一个Dummy环境
+
+name: fuwei_task_image
+
+# 原始图片是 640x480，但Transformer模型通常需要 Resize 到 224x224
+image_shape: &image_shape [3, 224, 224] 
+
+shape_meta: &shape_meta
+  # acceptable types: rgb, low_dim
+  obs:
+    # 对应数据集里的camera
+    camera_top:
+      shape: *image_shape
+      type: rgb
+      horizon: ${n_obs_steps}
+    camera_middle:
+      shape: *image_shape
+      type: rgb
+      horizon: ${n_obs_steps}
+    camera_left_wrist:
+      shape: *image_shape
+      type: rgb
+      horizon: ${n_obs_steps}
+    camera_right_wrist:
+      shape: *image_shape
+      type: rgb
+      horizon: ${n_obs_steps}
+    #  对应数据集里的 qpos (26维)
+    agent_pos:
+      shape: [26]
+      type: low_dim
+      horizon: ${n_obs_steps}
+  # 对应数据集里的 action (26维)
+  action:
+    shape: [26]
+    horizon: ${horizon}
+
+env_runner:
+  _target_: maniflow.env_runner.robot_runner.RobotRunner
+  eval_episodes: 10
+  max_steps: 300
+  n_obs_steps: ${n_obs_steps}
+  n_action_steps: ${n_action_steps}
+  task_name: fuwei_real_robot
+  # 真实机器人通常没有 task_config，除非在跑 Sim2Real
+  # task_config: ${robotwin_task.robotwin_env} 
+
+dataset:
+  # 需要确保 Python 代码中有这个类，或者把这里改成你实际用来读 HDF5 的类名
+  # 如果打算复用 RoboTwinImageDataset 并修改其内部逻辑，保持原名即可
+  _target_: maniflow.dataset.fuwei_s6_image_dataset.FuweiImageDataset
+  
+  # 数据集文件夹路径
+  data_dir: ${data_dir}
+  
+  # 图像处理参数
+  resize_shape: [224, 224] # 读取 640x480 后 resize
+  
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  seed: 42
+  val_ratio: 0.1 # 真实数据通常较少，留10%做验证
+  max_train_episodes: null

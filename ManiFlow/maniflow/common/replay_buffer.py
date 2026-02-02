@@ -2,6 +2,7 @@ from typing import Union, Dict, Optional
 import os
 import math
 import numbers
+from tqdm import tqdm
 import zarr
 import numcodecs
 import numpy as np
@@ -208,6 +209,7 @@ class ReplayBuffer:
         cprint("--------------------------", 'green')
         return buffer
     
+    ''' 
     @classmethod
     def copy_from_path(cls, zarr_path, backend=None, store=None, keys=None, 
             chunks: Dict[str,tuple]=dict(), 
@@ -225,6 +227,88 @@ class ReplayBuffer:
         return cls.copy_from_store(src_store=group.store, store=store, 
             keys=keys, chunks=chunks, compressors=compressors, 
             if_exists=if_exists, **kwargs)
+    '''
+    @classmethod
+    def copy_from_path(cls, zarr_path, backend=None, store=None, keys=None, 
+            chunks: Dict[str,tuple]=dict(), 
+            compressors: Union[dict, str, numcodecs.abc.Codec]=dict(), 
+            if_exists='replace',
+            **kwargs):
+        """
+        Copy a on-disk zarr to in-memory compressed with Progress Bar.
+        Recommended for large datasets.
+        """
+        # 如果指定了 store，说明不是加载到内存，而是复制到另一个存储后端，走原有逻辑
+        if store is not None:
+            if backend == 'numpy':
+                print('backend argument is deprecated!')
+                store = None
+            group = zarr.open(os.path.expanduser(zarr_path), 'r')
+            return cls.copy_from_store(src_store=group.store, store=store, 
+                keys=keys, chunks=chunks, compressors=compressors, 
+                if_exists=if_exists, **kwargs)
+
+        # === 针对加载到内存 (Training) 的优化逻辑 ===
+        zarr_path = os.path.expanduser(zarr_path)
+        print(f"[ReplayBuffer] Opening Zarr: {zarr_path}")
+        group = zarr.open(zarr_path, mode='r')
+        
+        # 1. 加载 Meta 数据 (通常很小，直接读取)
+        meta = dict()
+        if 'meta' in group:
+            for key in group['meta'].keys():
+                val = group['meta'][key]
+                if len(val.shape) == 0:
+                    meta[key] = np.array(val)
+                else:
+                    meta[key] = val[:]
+        
+        # 2. 确定需要加载的数据 Key
+        if keys is None:
+            keys = list(group['data'].keys())
+        
+        data = dict()
+        print(f"[ReplayBuffer] Loading data keys: {keys}")
+
+        # 3. 带进度条的分块加载
+        for key in keys:
+            if key not in group['data']:
+                print(f"Warning: Key {key} not found in Zarr data group.")
+                continue
+                
+            arr = group['data'][key]
+            total_len = arr.shape[0]
+            
+            # 预分配内存 (比 append 快得多)
+            np_arr = np.empty(arr.shape, dtype=arr.dtype)
+            
+            # 确定分块大小 (例如 10000 帧或者按照 Zarr 原有的 Chunk)
+            # 使用较大的 chunk size 可以减少 I/O 请求次数，提高机械硬盘/网络存储的吞吐量
+            step_size = 10000 
+            if hasattr(arr, 'chunks') and arr.chunks:
+                # 确保读取大小至少是一个 Zarr Chunk 的倍数
+                step_size = max(step_size, arr.chunks[0] * 10) 
+
+            # 进度条描述
+            desc = f"Loading {key: <15}" # 对齐美观
+            
+            with tqdm(total=total_len, desc=desc, unit="frames", ncols=100) as pbar:
+                for i in range(0, total_len, step_size):
+                    end = min(i + step_size, total_len)
+                    # 核心读取操作：分片读取
+                    np_arr[i:end] = arr[i:end]
+                    pbar.update(end - i)
+            
+            data[key] = np_arr
+
+        # 4. 组装 Root 字典并返回实例
+        root = {
+            'meta': meta,
+            'data': data
+        }
+        cprint("[ReplayBuffer] All data loaded successfully.", "green")
+        return cls(root=root)
+    
 
     # ============= save methods ===============
     def save_to_store(self, store, 
